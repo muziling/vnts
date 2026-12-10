@@ -129,6 +129,7 @@ pub struct IpRouteInfo {
     pub client_latency_ms: u32,
     pub advertised_subnets: Vec<ipnet::Ipv4Net>,
     pub client_type: crate::server::control_server::db::ClientType,
+    pub identity: Option<crate::protocol::rpc_message::ClientInfo>,
 }
 
 impl IpRouteInfo {
@@ -148,6 +149,25 @@ pub struct PeerServerManager {
 }
 
 impl PeerServerManager {
+    pub fn remote_client_infos(
+        &self,
+        network_code: &str,
+    ) -> Vec<crate::protocol::rpc_message::ClientInfo> {
+        self.ip_to_routes
+            .get(network_code)
+            .map(|ips| {
+                ips.iter()
+                    .filter_map(|routes| {
+                        routes
+                            .value()
+                            .iter()
+                            .find(|route| route.peer_info.is_connected())
+                            .and_then(|r| r.identity.clone())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
     pub fn new(token: String, network_state_provider: NetworkStateProvider) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(token.as_bytes());
@@ -176,8 +196,14 @@ impl PeerServerManager {
         let server_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(config)
             .map_err(|e| anyhow::anyhow!("QUIC TLS config error: {:?}", e))?;
         let server_config = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
-        let endpoint = quinn::Endpoint::server(server_config, bind_addr)
-            .context(format!("peer server error:{}", bind_addr))?;
+        let runtime = quinn::default_runtime().context("no QUIC async runtime found")?;
+        let endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(server_config),
+            crate::utils::net::bind_udp_socket(bind_addr)?,
+            runtime,
+        )
+        .context(format!("peer server error:{}", bind_addr))?;
 
         log::info!("Peer server listening on: {}", bind_addr);
 
@@ -526,9 +552,29 @@ impl PeerServerManager {
             .network_state_provider
             .get_network_state(&forward.network_code)
         {
-            use crate::protocol::ip_packet_protocol::NetPacket;
+            use crate::protocol::ip_packet_protocol::{MsgType, NetPacket};
             if let Ok(packet) = NetPacket::new(forward.data) {
+                if matches!(packet.msg_type(), Ok(MsgType::ReverseProxy)) {
+                    return;
+                }
                 let dest = Ipv4Addr::from(packet.dest_id());
+                if packet.msg_type().ok()
+                    == Some(crate::protocol::ip_packet_protocol::MsgType::Application)
+                {
+                    let source = Ipv4Addr::from(packet.src_id());
+                    if state.group_type()
+                        != crate::server::control_server::db::GroupType::RemoteDesktop
+                        || self.remote_client_type(&forward.network_code, source)
+                            != Some(crate::server::control_server::db::ClientType::RemoteDesktop)
+                        || state.get_device_entry_by_ip(dest).is_none_or(|d| {
+                            d.client_type
+                                != crate::server::control_server::db::ClientType::RemoteDesktop
+                        })
+                    {
+                        return;
+                    }
+                }
+
                 if matches!(
                     packet.msg_type().ok(),
                     Some(crate::protocol::ip_packet_protocol::MsgType::Ikev2Relay)
@@ -661,6 +707,13 @@ impl PeerServerManager {
 
             let mut synced_ips = std::collections::HashSet::new();
 
+            if self
+                .network_state_provider
+                .get(&net_info.network_code)
+                .is_some_and(|state| state.group_type() as u32 != net_info.group_type)
+            {
+                continue;
+            }
             for client in net_info.clients {
                 let ip = Ipv4Addr::from(client.ip);
                 synced_ips.insert(ip);
@@ -668,6 +721,9 @@ impl PeerServerManager {
                 let client_type = match client.client_type() {
                     crate::protocol::server_message::ClientType::Ikev2 => {
                         crate::server::control_server::db::ClientType::Ikev2
+                    }
+                    crate::protocol::server_message::ClientType::RemoteDesktop => {
+                        crate::server::control_server::db::ClientType::RemoteDesktop
                     }
                     crate::protocol::server_message::ClientType::Vnt => {
                         crate::server::control_server::db::ClientType::Vnt
@@ -690,6 +746,18 @@ impl PeerServerManager {
                     client_latency_ms: client.latency_ms,
                     advertised_subnets,
                     client_type,
+                    identity: (!client.device_id.is_empty()).then_some({
+                        crate::protocol::rpc_message::ClientInfo {
+                            id: client.device_id,
+                            name: client.name,
+                            version: client.version,
+                            key_sign: client.key_sign,
+                            ip: client.ip,
+                            online: true,
+                            last_connected_time: 0,
+                            client_type: client_type as i32,
+                        }
+                    }),
                 };
 
                 ip_map
@@ -702,6 +770,7 @@ impl PeerServerManager {
                             existing.client_latency_ms = client.latency_ms;
                             existing.advertised_subnets = route_info.advertised_subnets.clone();
                             existing.client_type = route_info.client_type;
+                            existing.identity = route_info.identity.clone();
                         } else {
                             routes.push(route_info.clone());
                         }
@@ -776,23 +845,44 @@ impl PeerServerManager {
         &self,
         network_codes: Vec<String>,
     ) -> ServerClientInfoResponse {
+        let progress = crate::utils::diagnostics::Operation::new(
+            "peer_client_info",
+            format!("networks={}", network_codes.len()),
+        );
         let mut networks = Vec::new();
 
         for network_code in network_codes {
-            let clients = if let Some(state) =
-                self.network_state_provider.get_network_state(&network_code)
-            {
-                let clients: Vec<ClientLatencyInfo> = state
-                    .sender_map()
-                    .iter()
-                    .map(|entry| {
-                        let ip = *entry.key();
-                        let latency_ms = state
-                            .get_device_entry_by_ip(ip)
-                            .and_then(|device| device.latency_ms)
-                            .unwrap_or(DEFAULT_CLIENT_LATENCY_MS);
+            let network_progress = crate::utils::diagnostics::Operation::new(
+                "peer_client_info_network",
+                format!("network_code={network_code}"),
+            );
+            network_progress.stage("snapshot_senders_and_inspect_devices");
+            progress.stage("build_network_info");
+            let clients =
+                if let Some(state) = self.network_state_provider.get_network_state(&network_code) {
+                    let clients: Vec<ClientLatencyInfo> = state
+                        .sender_snapshot()
+                        .into_iter()
+                        .map(|(ip, _sender)| {
+                            let latency_ms = state
+                                .get_device_entry_by_ip(ip)
+                                .and_then(|device| device.latency_ms)
+                                .unwrap_or(DEFAULT_CLIENT_LATENCY_MS);
 
-                        ClientLatencyInfo {
+                            ClientLatencyInfo {
+                            device_id: state
+                                .get_device_entry_by_ip(ip)
+                                .map(|d| d.device_id)
+                                .unwrap_or_default(),
+                            name: state
+                                .get_device_entry_by_ip(ip)
+                                .map(|d| d.runtime_device_name.unwrap_or(d.device_name))
+                                .unwrap_or_default(),
+                            version: state
+                                .get_device_entry_by_ip(ip)
+                                .map(|d| d.device_version)
+                                .unwrap_or_default(),
+                            key_sign: state.get_device_entry_by_ip(ip).and_then(|d| d.key_sign),
                             ip: u32::from(ip),
                             latency_ms,
                             advertised_subnets: state
@@ -810,6 +900,12 @@ impl PeerServerManager {
                                 .get_device_entry_by_ip(ip)
                                 .map(|device| device.client_type)
                             {
+                                Some(
+                                    crate::server::control_server::db::ClientType::RemoteDesktop,
+                                ) => {
+                                    crate::protocol::server_message::ClientType::RemoteDesktop
+                                        as i32
+                                }
                                 Some(crate::server::control_server::db::ClientType::Ikev2) => {
                                     crate::protocol::server_message::ClientType::Ikev2 as i32
                                 }
@@ -819,13 +915,18 @@ impl PeerServerManager {
                                 _ => crate::protocol::server_message::ClientType::Vnt as i32,
                             },
                         }
-                    })
-                    .collect();
-                clients
-            } else {
-                Vec::new()
-            };
+                        })
+                        .collect();
+                    clients
+                } else {
+                    Vec::new()
+                };
             networks.push(NetworkInfo {
+                group_type: self
+                    .network_state_provider
+                    .get(&network_code)
+                    .map(|s| s.group_type() as u32)
+                    .unwrap_or(0),
                 network_code,
                 clients,
             });
@@ -1403,12 +1504,14 @@ mod tests {
             ip,
             vec![
                 IpRouteInfo {
+                    identity: None,
                     peer_info: removed_peer.clone(),
                     client_latency_ms: 10,
                     advertised_subnets: Vec::new(),
                     client_type: crate::server::control_server::db::ClientType::Vnt,
                 },
                 IpRouteInfo {
+                    identity: None,
                     peer_info: retained_peer.clone(),
                     client_latency_ms: 20,
                     advertised_subnets: Vec::new(),
@@ -1434,6 +1537,7 @@ mod tests {
         routes.insert(
             Ipv4Addr::new(10, 0, 0, 2),
             vec![IpRouteInfo {
+                identity: None,
                 peer_info: removed_peer.clone(),
                 client_latency_ms: 10,
                 advertised_subnets: Vec::new(),
@@ -1461,6 +1565,7 @@ mod tests {
         state
             .allocate_ip_and_get_entry(
                 RegRequestMsg {
+                    client_type: crate::protocol::control_message::ClientType::Vnt,
                     network_code: "net-a".to_string(),
                     device_id: "device-a".to_string(),
                     ip: Some(target_ip),
@@ -1473,6 +1578,8 @@ mod tests {
                     advertised_subnets: Vec::new(),
                     allow_ikev2: false,
                     allow_wireguard: false,
+                    subscription: None,
+                    client_instance_id: Vec::new(),
                 },
                 1,
                 client_tx,
@@ -1565,8 +1672,13 @@ mod tests {
                 &mut network_codes,
                 crate::protocol::server_message::ServerClientInfoResponse {
                     networks: vec![crate::protocol::server_message::NetworkInfo {
+                        group_type: 0,
                         network_code: "ike-peer".to_string(),
                         clients: vec![crate::protocol::server_message::ClientLatencyInfo {
+                            device_id: String::new(),
+                            name: String::new(),
+                            version: String::new(),
+                            key_sign: None,
                             ip: ip.into(),
                             latency_ms: 10,
                             advertised_subnets: Vec::new(),
@@ -1582,5 +1694,103 @@ mod tests {
             route[0].client_type,
             crate::server::control_server::db::ClientType::Ikev2
         );
+    }
+    #[tokio::test]
+    async fn remote_peer_inventory_preserves_identity_and_group_purpose() {
+        let manager = manager();
+        let state = Arc::new(
+            NetworkState::new_from_db(
+                "remote-peer".into(),
+                "10.234.29.0/24".parse().unwrap(),
+                "10.234.29.1".parse().unwrap(),
+                Duration::from_secs(3600),
+            )
+            .await,
+        );
+        state.set_group_type(crate::server::control_server::db::GroupType::RemoteDesktop);
+        manager
+            .network_state_provider
+            .insert("remote-peer".into(), state);
+        let peer = Arc::new(PeerServerInfo::new("127.0.0.1:40001".into(), true));
+        peer.inner.write().connected = true;
+        let mut networks = std::collections::HashSet::new();
+        let snapshot = |kind| crate::protocol::server_message::ServerClientInfoResponse {
+            networks: vec![crate::protocol::server_message::NetworkInfo {
+                group_type: kind,
+                network_code: "remote-peer".into(),
+                clients: vec![crate::protocol::server_message::ClientLatencyInfo {
+                    device_id: "remote-host".into(),
+                    name: "Remote Host".into(),
+                    version: "test".into(),
+                    key_sign: Some("key-sign".into()),
+                    ip: 1001,
+                    latency_ms: 10,
+                    advertised_subnets: Vec::new(),
+                    client_type: crate::protocol::server_message::ClientType::RemoteDesktop as i32,
+                }],
+            }],
+        };
+        manager
+            .handle_client_info_response(&peer, &mut networks, snapshot(0))
+            .await;
+        assert!(manager.remote_client_infos("remote-peer").is_empty());
+        manager
+            .handle_client_info_response(&peer, &mut networks, snapshot(1))
+            .await;
+        let devices = manager.remote_client_infos("remote-peer");
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].id, "remote-host");
+        assert_eq!(devices[0].name, "Remote Host");
+        assert_eq!(devices[0].client_type, 3);
+        assert_eq!(
+            manager.remote_client_type("remote-peer", Ipv4Addr::from(1001)),
+            Some(crate::server::control_server::db::ClientType::RemoteDesktop)
+        );
+        let service = crate::server::control_server::service::ControlService::new(
+            "10.26.0.0/24".parse().unwrap(),
+            Default::default(),
+            Default::default(),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        service.set_peer_manager(Arc::new(manager));
+        let request = |device: &str, id: &str| RegRequestMsg {
+            client_type: crate::protocol::control_message::ClientType::RemoteDesktop,
+            network_code: "remote-peer".into(),
+            device_id: device.into(),
+            ip: Some(
+                id.parse::<crate::connection_id::ConnectionId>()
+                    .unwrap()
+                    .transport_key(),
+            ),
+            name: device.into(),
+            version: "test".into(),
+            key_sign: None,
+            ip_variable: true,
+            server_id: 0,
+            registration_mode: RegistrationMode::Normal,
+            advertised_subnets: Vec::new(),
+            allow_ikev2: false,
+            allow_wireguard: false,
+            subscription: None,
+            client_instance_id: Vec::new(),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(128);
+        assert!(
+            service
+                .register(request("intruder", "001"), tx.clone())
+                .await
+                .is_err()
+        );
+        let same = service
+            .register(request("remote-host", "001"), tx.clone())
+            .await
+            .unwrap();
+        let distinct = service
+            .register(request("distinct", "0001"), tx)
+            .await
+            .unwrap();
+        assert_ne!(same.ip, distinct.ip);
     }
 }

@@ -18,7 +18,11 @@ pub struct ConfigFile {
     #[serde(default)]
     pub custom_nets: HashMap<String, Ipv4Net>,
     #[serde(default)]
+    pub group_types: HashMap<String, crate::server::control_server::db::GroupType>,
+    #[serde(default)]
     pub white_list: HashSet<String>,
+    #[serde(default)]
+    pub white_list_patterns: HashSet<String>,
     pub lease_duration: u64,
     pub web_bind: Option<SocketAddr>,
     pub username: Option<String>,
@@ -31,6 +35,120 @@ pub struct ConfigFile {
     pub server_token: Option<String>,
     pub ikev2: Option<Ikev2Config>,
     pub wireguard: Option<WireGuardConfig>,
+    #[serde(default)]
+    pub client_access: ClientAccessConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) port_mappings: Vec<crate::server::reverse_proxy::MappingRule>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
+pub struct ClientAccessConfig {
+    /// The one control endpoint embedded in newly issued subscriptions.
+    #[serde(default)]
+    pub subscription_server: String,
+    /// Default data-plane endpoints. An empty list means the subscription endpoint.
+    #[serde(default)]
+    pub traffic_servers: Vec<String>,
+}
+
+impl ClientAccessConfig {
+    pub fn new(subscription_server: String, traffic_servers: Vec<String>) -> Self {
+        Self {
+            subscription_server,
+            traffic_servers,
+        }
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.effective_subscription_server().is_empty() {
+            anyhow::bail!("client_access.subscription_server 不能为空");
+        }
+        self.validate_optional()
+    }
+
+    pub fn validate_optional(&self) -> anyhow::Result<()> {
+        let subscription_server = self.effective_subscription_server();
+        if subscription_server.is_empty() && !self.effective_traffic_servers().is_empty() {
+            anyhow::bail!("配置 client_access.traffic_servers 前必须先配置 subscription_server");
+        }
+        if !subscription_server.is_empty() {
+            let trimmed = subscription_server.trim();
+            if trimmed.is_empty() || subscription_server != trimmed {
+                anyhow::bail!("client_access.subscription_server 包含无效地址");
+            }
+            validate_client_endpoint(trimmed)?;
+        }
+        let mut unique = HashSet::new();
+        for endpoint in self.effective_traffic_servers() {
+            let trimmed = endpoint.trim();
+            if trimmed.is_empty() || endpoint != trimmed {
+                anyhow::bail!("client_access 包含无效地址");
+            }
+            validate_client_endpoint(trimmed)?;
+            if !unique.insert(trimmed.to_string()) {
+                anyhow::bail!("client_access 包含重复地址");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn effective_subscription_server(&self) -> String {
+        self.subscription_server.clone()
+    }
+
+    pub fn effective_traffic_servers(&self) -> Vec<String> {
+        self.traffic_servers.clone()
+    }
+
+    pub fn resolved_traffic_servers(&self) -> Vec<String> {
+        let servers = self.effective_traffic_servers();
+        if servers.is_empty() {
+            vec![self.effective_subscription_server()]
+        } else {
+            servers
+        }
+    }
+}
+
+fn validate_client_endpoint(endpoint: &str) -> anyhow::Result<()> {
+    let authority = ["tcp://", "quic://", "wss://"]
+        .into_iter()
+        .find_map(|scheme| endpoint.strip_prefix(scheme))
+        .ok_or_else(|| anyhow::anyhow!("客户端接入地址仅支持 tcp://、quic:// 或 wss://"))?;
+    if authority.is_empty()
+        || authority.bytes().any(|byte| byte.is_ascii_whitespace())
+        || authority.contains(['/', '?', '#', '@'])
+    {
+        anyhow::bail!("客户端接入地址格式无效，必须包含主机和端口");
+    }
+    if let Ok(address) = authority.parse::<SocketAddr>() {
+        if address.port() == 0 {
+            anyhow::bail!("客户端接入端口不能为 0");
+        }
+        return Ok(());
+    }
+    // A bracketed IPv6 authority should have parsed as SocketAddr above.
+    if authority.starts_with('[') || authority.contains(']') {
+        anyhow::bail!("客户端接入 IPv6 地址格式无效");
+    }
+    let (host, port) = authority
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow::anyhow!("客户端接入地址必须包含端口"))?;
+    if host.is_empty()
+        || host.contains(':')
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+    {
+        anyhow::bail!("客户端接入主机名无效");
+    }
+    let port: u16 = port
+        .parse()
+        .map_err(|_| anyhow::anyhow!("客户端接入端口无效"))?;
+    if port == 0 {
+        anyhow::bail!("客户端接入端口不能为 0");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -98,7 +216,9 @@ impl Default for ConfigFile {
             key: None,
             network: Ipv4Net::new_assert(Ipv4Addr::new(10, 26, 0, 0), 24),
             custom_nets: Default::default(),
+            group_types: Default::default(),
             white_list: Default::default(),
+            white_list_patterns: Default::default(),
             lease_duration: 24 * 60 * 60,
             web_bind: Some("[::]:29871".parse().unwrap()),
             username: Some("admin".to_string()),
@@ -109,6 +229,8 @@ impl Default for ConfigFile {
             server_token: None,
             ikev2: None,
             wireguard: None,
+            client_access: ClientAccessConfig::default(),
+            port_mappings: Vec::new(),
         }
     }
 }
@@ -141,8 +263,12 @@ impl ConfigFile {
     }
 
     fn validate(&self) -> anyhow::Result<()> {
+        crate::server::reverse_proxy::ReverseProxy::validate(&self.port_mappings)?;
         for network_code in self.white_list.iter().chain(self.custom_nets.keys()) {
             validate_network_code(network_code)?;
+        }
+        for pattern in &self.white_list_patterns {
+            validate_network_pattern(pattern)?;
         }
         if let Some(ikev2) = &self.ikev2 {
             ikev2.validate()?;
@@ -150,6 +276,9 @@ impl ConfigFile {
         if let Some(wireguard) = &self.wireguard {
             wireguard.validate()?;
         }
+        // An empty endpoint list is allowed at process startup so existing
+        // installations remain compatible. Managed-device creation validates it.
+        self.client_access.validate_optional()?;
         Ok(())
     }
 }
@@ -277,24 +406,40 @@ pub fn validate_network_code(network_code: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn update_white_list(path: &Path, network_codes: &[String]) -> anyhow::Result<()> {
+pub fn validate_network_pattern(pattern: &str) -> anyhow::Result<()> {
+    validate_network_code(pattern)?;
+    anyhow::ensure!(
+        pattern.contains('*') && !pattern.trim_matches('*').is_empty(),
+        "通配符规则必须包含 * 和至少一个非星号字符"
+    );
+    Ok(())
+}
+
+pub fn update_white_list(
+    path: &Path,
+    network_codes: &[String],
+    network_patterns: &[String],
+) -> anyhow::Result<()> {
     for network_code in network_codes {
         validate_network_code(network_code)?;
+    }
+    for pattern in network_patterns {
+        validate_network_pattern(pattern)?;
     }
 
     let content = std::fs::read_to_string(path)?;
     let mut document = content.parse::<DocumentMut>()?;
-    if let Some(white_list) = document.get_mut("white_list").and_then(Item::as_array_mut) {
-        white_list.clear();
-        for network_code in network_codes {
-            white_list.push(network_code.as_str());
+    for (key, rules) in [
+        ("white_list", network_codes),
+        ("white_list_patterns", network_patterns),
+    ] {
+        if let Some(array) = document.get_mut(key).and_then(Item::as_array_mut) {
+            array.clear();
+            array.extend(rules.iter().map(String::as_str));
+        } else {
+            let array = rules.iter().map(String::as_str).collect::<Array>();
+            document[key] = Item::Value(Value::Array(array));
         }
-    } else {
-        let mut white_list = Array::new();
-        for network_code in network_codes {
-            white_list.push(network_code.as_str());
-        }
-        document["white_list"] = Item::Value(Value::Array(white_list));
     }
 
     persist_document(path, document.to_string())
@@ -306,6 +451,59 @@ pub fn load_ikev2_config(path: &Path) -> anyhow::Result<Option<Ikev2Config>> {
 
 pub fn load_wireguard_config(path: &Path) -> anyhow::Result<Option<WireGuardConfig>> {
     Ok(ConfigFile::load_from(Some(path.to_path_buf()))?.wireguard)
+}
+
+pub fn update_client_access_config(
+    path: &Path,
+    config: &ClientAccessConfig,
+) -> anyhow::Result<ClientAccessConfig> {
+    config.validate_optional()?;
+    let content = std::fs::read_to_string(path)?;
+    let mut document = content.parse::<DocumentMut>()?;
+    if !document.contains_key("client_access") {
+        document["client_access"] = Item::Table(Table::new());
+    }
+    let table = document["client_access"]
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("client_access 必须是表"))?;
+    table.remove("server");
+    table.remove("cert_mode");
+    insert_value(
+        table,
+        "subscription_server",
+        Value::from(config.effective_subscription_server()),
+    );
+    let mut traffic_servers = Array::new();
+    for endpoint in config.effective_traffic_servers() {
+        traffic_servers.push(endpoint);
+    }
+    insert_value(table, "traffic_servers", Value::Array(traffic_servers));
+    let rendered = document.to_string();
+    let parsed: ConfigFile = toml::from_str(&rendered)?;
+    parsed.client_access.validate_optional()?;
+    persist_document(path, rendered)?;
+    Ok(parsed.client_access)
+}
+
+pub(crate) fn update_port_mappings(
+    path: &Path,
+    rules: &[crate::server::reverse_proxy::MappingRule],
+) -> anyhow::Result<()> {
+    #[derive(Serialize)]
+    struct Mappings<'a> {
+        port_mappings: &'a [crate::server::reverse_proxy::MappingRule],
+    }
+
+    let mut document = std::fs::read_to_string(path)?.parse::<DocumentMut>()?;
+    let mut mappings = toml::to_string(&Mappings {
+        port_mappings: rules,
+    })?
+    .parse::<DocumentMut>()?;
+    document.remove("port_mappings");
+    if let Some(item) = mappings.remove("port_mappings") {
+        document.insert("port_mappings", item);
+    }
+    persist_document(path, document.to_string())
 }
 
 pub fn update_wireguard_config(
@@ -449,8 +647,10 @@ quic_bind = "[::]:29872"
 ws_bind = "[::]:29872"
 # 默认虚拟网段
 network = "10.26.0.0/24"
-# 网络编号白名单
+# 精确匹配的网络编码，星号按普通字符匹配
 white_list = []
+# 通配符规则，* 可位于任意位置，例如 "office-*" 或 "*-vpn"；两份列表均为空时允许所有网络
+white_list_patterns = []
 # IP租约时长，单位秒，默认24小时，离线超过这个时间IP就会被回收
 lease_duration = 86400
 # Web管理端绑定地址，不写则不启用web服务
@@ -507,10 +707,65 @@ key = "key.pem"
 #[cfg(test)]
 mod tests {
     use super::{
-        ConfigFile, Ikev2Config, load_ikev2_config, load_wireguard_config, update_ikev2_config,
-        update_white_list, update_wireguard_config, validate_network_code,
+        ClientAccessConfig, ConfigFile, Ikev2Config, load_ikev2_config, load_wireguard_config,
+        update_ikev2_config, update_white_list, update_wireguard_config, validate_network_code,
+        validate_network_pattern,
     };
     use std::collections::HashSet;
+
+    #[test]
+    fn client_access_requires_a_supported_host_and_nonzero_port() {
+        for endpoint in [
+            "tcp://vpn.example.com:29872",
+            "quic://192.0.2.10:443",
+            "wss://[2001:db8::1]:29872",
+        ] {
+            assert!(
+                ClientAccessConfig::new(endpoint.to_string(), Vec::new())
+                    .validate()
+                    .is_ok()
+            );
+        }
+        for endpoint in [
+            "http://vpn.example.com:29872",
+            "tcp://vpn.example.com",
+            "tcp://vpn.example.com:0",
+            "tcp://2001:db8::1:29872",
+            "tcp://vpn.example.com:29872/path",
+        ] {
+            assert!(
+                ClientAccessConfig::new(endpoint.to_string(), Vec::new())
+                    .validate()
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn client_access_serializes_only_subscription_and_traffic_servers() {
+        let access: ClientAccessConfig = toml::from_str(
+            r#"subscription_server = "tcp://control.example.com:29872"
+traffic_servers = ["quic://traffic.example.com:29872"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            access.effective_subscription_server(),
+            "tcp://control.example.com:29872"
+        );
+        assert_eq!(
+            access.effective_traffic_servers(),
+            vec!["quic://traffic.example.com:29872"]
+        );
+        let rendered = toml::to_string(&ClientAccessConfig::new(
+            access.effective_subscription_server(),
+            access.effective_traffic_servers(),
+        ))
+        .unwrap();
+        assert!(rendered.contains("subscription_server"));
+        assert!(rendered.contains("traffic_servers"));
+        assert!(!rendered.contains("cert_mode"));
+    }
 
     #[test]
     fn missing_white_list_and_custom_nets_use_empty_defaults() {
@@ -523,6 +778,7 @@ lease_duration = 86400
         .expect("config");
 
         assert!(config.white_list.is_empty());
+        assert!(config.white_list_patterns.is_empty());
         assert!(config.custom_nets.is_empty());
     }
 
@@ -587,6 +843,19 @@ white_list = [" net1"]
         assert!(validate_network_code("").is_err());
         assert!(validate_network_code(" net1").is_err());
         assert!(validate_network_code(&"网".repeat(11)).is_err());
+        assert!(validate_network_code("net*").is_ok());
+    }
+
+    #[test]
+    fn network_patterns_require_a_star_and_a_literal_within_the_byte_limit() {
+        for pattern in ["net*", "*net", "*net**", "net*prod", "*?*"] {
+            assert!(validate_network_pattern(pattern).is_ok(), "{pattern}");
+        }
+        for pattern in ["", "net", "*", "***", " net*", "*net "] {
+            assert!(validate_network_pattern(pattern).is_err(), "{pattern}");
+        }
+        assert!(validate_network_pattern(&format!("{}**", "网".repeat(10))).is_ok());
+        assert!(validate_network_pattern(&format!("{}***", "网".repeat(10))).is_err());
     }
 
     #[test]
@@ -603,16 +872,25 @@ lease_duration = 86400
         )
         .unwrap();
 
-        update_white_list(&path, &["alpha".to_string(), "beta".to_string()]).unwrap();
+        update_white_list(
+            &path,
+            &["alpha*".to_string(), "beta".to_string()],
+            &["*vpn".to_string()],
+        )
+        .unwrap();
 
-        let updated = std::fs::read_to_string(path).unwrap();
+        let updated = std::fs::read_to_string(&path).unwrap();
         assert!(updated.contains("# keep this comment"));
         assert!(updated.contains("# whitelist comment"));
         assert!(updated.contains("network = \"10.26.0.0/24\""));
-        let config: ConfigFile = toml::from_str(&updated).unwrap();
+        let config = ConfigFile::load_from(Some(path)).unwrap();
         assert_eq!(
             config.white_list,
-            HashSet::from(["alpha".to_string(), "beta".to_string()])
+            HashSet::from(["alpha*".to_string(), "beta".to_string()])
+        );
+        assert_eq!(
+            config.white_list_patterns,
+            HashSet::from(["*vpn".to_string()])
         );
     }
 

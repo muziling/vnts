@@ -104,15 +104,17 @@ pub enum MsgType {
     RpcReq = 14,
     RpcRes = 15,
 
-    UpdateIp = 16,
-
     Quic = 17,
+    Application = 33,
 
     FastReg = 22,
     SubnetSyncReq = 23,
     SubnetSyncRes = 24,
     Ikev2Relay = 25,
     WireGuardRelay = 26,
+    SubscriptionConfigPush = 31,
+    SubscriptionConfigAck = 32,
+    ReverseProxy = 34,
 }
 
 impl From<MsgType> for u8 {
@@ -146,15 +148,17 @@ impl TryFrom<u8> for MsgType {
             14 => MsgType::RpcReq,
             15 => MsgType::RpcRes,
 
-            16 => MsgType::UpdateIp,
-
             17 => MsgType::Quic,
+            33 => MsgType::Application,
 
             22 => MsgType::FastReg,
             23 => MsgType::SubnetSyncReq,
             24 => MsgType::SubnetSyncRes,
             25 => MsgType::Ikev2Relay,
             26 => MsgType::WireGuardRelay,
+            31 => MsgType::SubscriptionConfigPush,
+            32 => MsgType::SubscriptionConfigAck,
+            34 => MsgType::ReverseProxy,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,

@@ -26,8 +26,14 @@ pub async fn listen(quic_config: QuicConfig, control_service: ControlService) ->
     let server_crypto = QuicServerConfig::try_from(config)
         .map_err(|e| anyhow::anyhow!("QUIC TLS config error: {:?}", e))?;
     let server_config = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
-    let endpoint = quinn::Endpoint::server(server_config, quic_config.addr)
-        .context(format!("server error:{}", quic_config.addr))?;
+    let runtime = quinn::default_runtime().context("no QUIC async runtime found")?;
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(server_config),
+        crate::utils::net::bind_udp_socket(quic_config.addr)?,
+        runtime,
+    )
+    .context(format!("server error:{}", quic_config.addr))?;
     log::info!("QUIC listening on: {}", quic_config.addr);
 
     tokio::spawn(async move {
@@ -103,6 +109,11 @@ async fn quic_stream_handle(
         bail!("framed_read next empty");
     };
     let buf = first?;
+    if let Some(token) = crate::protocol::reverse_proxy::read_attach(&buf) {
+        return control_service
+            .reverse_proxy
+            .attach(token, framed_write, framed_read);
+    }
     let (out_sender, mut out_receiver) = tokio::sync::mpsc::channel(1024);
     let (in_sender, mut in_receiver) = tokio::sync::mpsc::channel(1024);
     let mut handler = ControlHandler::new(control_service, addr, out_sender.downgrade());
@@ -119,7 +130,8 @@ async fn quic_stream_handle(
                         break;
                     }
                 }
-                Some(rs) = framed_read.next() => {
+                rs = framed_read.next() => {
+                    let Some(rs) = rs else { break; };
                     match rs {
                         Ok(bytes) => {
                             if in_sender.send(bytes).await.is_err() {

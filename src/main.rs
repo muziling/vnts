@@ -1,5 +1,6 @@
+pub mod connection_id;
 use crate::server::TurnConfig;
-use crate::server::control_server::service::ControlService;
+use crate::server::control_server::service::{ControlService, NetworkWhitelist};
 use crate::server::peer_server::PeerServerManager;
 use crate::utils::config::ConfigFile;
 use clap::Parser;
@@ -8,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod http;
+mod managed_config;
 mod protocol;
 mod server;
 mod utils;
@@ -31,6 +33,7 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     utils::log::log_init("vnts2");
+    utils::diagnostics::start_watchdog();
     log::info!("version: {:?}", env!("CARGO_PKG_VERSION"));
     let config_path = args
         .conf
@@ -77,22 +80,33 @@ async fn main() -> anyhow::Result<()> {
         cert: conf.cert.clone(),
         key: conf.key.clone(),
     };
+    let client_listener_ports = (
+        conf.tcp_bind.map(|addr| addr.port()),
+        conf.quic_bind.map(|addr| addr.port()),
+        conf.ws_bind.map(|addr| addr.port()),
+    );
 
     let web_bind = conf.web_bind;
     let ikev2_config = conf.ikev2.clone();
     let wireguard_config = conf.wireguard.clone();
+    let client_access = conf.client_access.clone();
     let username = conf.username.unwrap_or("admin".to_string());
     let password = conf.password.unwrap_or("admin".to_string());
 
-    let control_service = ControlService::new(
+    let control_service = ControlService::new_with_groups(
         conf.network,
         conf.custom_nets,
-        conf.white_list,
+        NetworkWhitelist {
+            network_codes: conf.white_list,
+            network_patterns: conf.white_list_patterns,
+        },
         Duration::from_secs(conf.lease_duration),
+        conf.group_types,
     )
     .await?;
 
-    server::turn_server_start(turn_config, control_service.clone()).await?;
+    let certificate_fingerprint =
+        server::turn_server_start(turn_config, control_service.clone()).await?;
 
     if need_peer_manager {
         init_peer_manager(&peer_conf, &control_service).await;
@@ -108,13 +122,21 @@ async fn main() -> anyhow::Result<()> {
         control_service.set_wireguard_manager(wireguard);
     }
 
-    if let Some(web_bind) = web_bind {
+    let web_listener = web_bind
+        .map(|addr| tokio::net::TcpListener::from_std(utils::net::bind_tcp_listener(addr)?))
+        .transpose()?;
+    control_service.reverse_proxy.start(conf.port_mappings);
+
+    if let Some(web_listener) = web_listener {
         http::web_server::start_http_server(
             control_service,
             username,
             password,
-            web_bind,
+            web_listener,
             config_path,
+            client_access,
+            certificate_fingerprint,
+            client_listener_ports,
         )
         .await?;
         return Ok(());

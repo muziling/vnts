@@ -8,6 +8,8 @@ import type {
   NetworkInfo,
   NetworkWhitelistSettings,
   PeerServersResponse,
+  PortMapping,
+  PortMappingConfig,
   Ikev2ServiceInfo,
   UpdateIkev2ServicePayload,
   UpdateNetworkPayload,
@@ -15,6 +17,11 @@ import type {
   DeviceWireGuardAccessInfo,
   WireGuardServiceInfo,
   UpdateWireGuardServicePayload,
+  ClientAccessSettings,
+  ManagedConfig,
+  ManagedConfigMutation,
+  CreateManagedDevicePayload,
+  DeviceIpType,
 } from '@/types'
 
 export const authApi = {
@@ -68,6 +75,21 @@ export const deviceApi = {
     ),
 }
 
+export const managedDeviceApi = {
+  create: (payload: CreateManagedDevicePayload) =>
+    request<ManagedConfigMutation>('/devices', { method: 'POST', body: { ...payload, client_type: payload.client_type ?? 'VNT' } }),
+  get: (code: string, deviceId: string) =>
+    request<ManagedConfig>(`/networks/${encodeURIComponent(code)}/devices/${encodeURIComponent(deviceId)}/client-config`),
+  update: (code: string, deviceId: string, configToml: string, subscriptionServer: string, trafficServersOverride: string[], deviceName: string, ip: string, ipType: DeviceIpType, remote = false) =>
+    request<ManagedConfigMutation>(`/networks/${encodeURIComponent(code)}/devices/${encodeURIComponent(deviceId)}/client-config`, {
+      method: 'PUT', body: { config_toml: configToml, subscription_server: subscriptionServer, traffic_servers_override: trafficServersOverride, device_name: deviceName, ...(remote ? { connection_id: ip } : { ip, ip_type: ipType }) },
+    }),
+  subscription: (code: string, deviceId: string) =>
+    request<{ subscription: string }>(`/networks/${encodeURIComponent(code)}/devices/${encodeURIComponent(deviceId)}/subscription`),
+  disconnect: (code: string, deviceId: string) =>
+    request<boolean>(`/networks/${encodeURIComponent(code)}/devices/${encodeURIComponent(deviceId)}/disconnect`, { method: 'POST' }),
+}
+
 export const peerServerApi = {
   list: () => request<PeerServersResponse>('/peer_servers'),
   add: (serverAddr: string) =>
@@ -77,6 +99,9 @@ export const peerServerApi = {
 }
 
 export const settingsApi = {
+  getClientAccess: () => request<ClientAccessSettings>('/settings/client-access'),
+  updateClientAccess: (payload: ClientAccessSettings) =>
+    request<ClientAccessSettings>('/settings/client-access', { method: 'PUT', body: payload }),
   getNetworkWhitelist: () =>
     request<NetworkWhitelistSettings>('/settings/network-whitelist'),
   updateNetworkWhitelist: (payload: NetworkWhitelistSettings) =>
@@ -100,4 +125,15 @@ export const settingsApi = {
     downloadFile(`/ikev2/ca-certificate?format=${format}`, `vnt-ikev2-ca.${format === 'der' ? 'cer' : 'pem'}`),
   downloadIkev2ServerCertificate: (format: 'der' | 'pem' = 'der') =>
     downloadFile(`/ikev2/server-certificate?format=${format}`, `vnt-ikev2-server.${format === 'der' ? 'cer' : 'pem'}`),
+}
+
+export const portMappingApi = {
+  list: () => request<PortMapping[]>('/port-mappings'),
+  poll: () => fetchSilent<PortMapping[]>('/port-mappings'),
+  create: (body: PortMappingConfig) =>
+    request<PortMapping[]>('/port-mappings', { method: 'POST', body }),
+  update: (id: string, body: PortMappingConfig) =>
+    request<PortMapping[]>(`/port-mappings/${encodeURIComponent(id)}`, { method: 'PUT', body }),
+  remove: (id: string) =>
+    request<PortMapping[]>(`/port-mappings/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 }

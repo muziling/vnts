@@ -31,16 +31,13 @@ pub async fn listen(
 
     let tls_acceptor = TlsAcceptor::from(Arc::new(config));
 
-    let listener = TcpListener::bind(ws_config.addr)
-        .await
+    let listener = TcpListener::from_std(crate::utils::net::bind_tcp_listener(ws_config.addr)?)
         .context(format!("tcp bind error:{}", ws_config.addr))?;
 
     log::info!("WebSocket listening on: {} (TLS)", ws_config.addr,);
 
     tokio::spawn(async move {
-        if let Err(e) = ws_accept(tls_acceptor, listener, control_service).await {
-            log::error!("ws_accept:{e:?}")
-        }
+        ws_accept(tls_acceptor, listener, control_service).await;
     });
 
     Ok(())
@@ -50,9 +47,16 @@ async fn ws_accept(
     tls_acceptor: TlsAcceptor,
     listener: TcpListener,
     control_service: ControlService,
-) -> anyhow::Result<()> {
+) {
     loop {
-        let (stream, peer_addr) = listener.accept().await.context("tcp accept error")?;
+        let (stream, peer_addr) = match listener.accept().await {
+            Ok(connection) => connection,
+            Err(error) => {
+                log::error!("websocket tcp accept error: {error}");
+                tokio::time::sleep(crate::server::ACCEPT_ERROR_RETRY_DELAY).await;
+                continue;
+            }
+        };
         log::info!("accept websocket connection: {peer_addr}");
 
         let tls_acceptor = tls_acceptor.clone();
@@ -110,6 +114,21 @@ where
         _ => bail!("unexpected first message type"),
     };
 
+    if let Some(token) = crate::protocol::reverse_proxy::read_attach(&buf) {
+        let (send, recv) = ws_stream.split();
+        let send = send
+            .with(|bytes| std::future::ready(Ok::<_, tungstenite::Error>(Message::Binary(bytes))));
+        let recv = recv.filter_map(|item| {
+            std::future::ready(match item {
+                Ok(Message::Binary(bytes)) => Some(Ok(bytes)),
+                Ok(Message::Close(_)) => Some(Err(tungstenite::Error::ConnectionClosed)),
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
+            })
+        });
+        return control_service.reverse_proxy.attach(token, send, recv);
+    }
+
     let (out_sender, mut out_receiver) = tokio::sync::mpsc::channel(1024);
     let (in_sender, mut in_receiver) = tokio::sync::mpsc::channel(1024);
 
@@ -126,7 +145,8 @@ where
                         break;
                     }
                 }
-                Some(rs) = ws_stream.next() => {
+                rs = ws_stream.next() => {
+                    let Some(rs) = rs else { break; };
                     match rs {
                         Ok(msg) => {
                             match msg {
